@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: 'postgres:latest'
+    environment:
+      - 'POSTGRES_DB=kassendb'
+      - 'POSTGRES_PASSWORD=neues_passwort'
+      - 'POSTGRES_USER=postgres'
+    ports:
+      - '5432'
+
+
+
+# CORS-Konfiguration für die Entwicklung
+# Hinweis: In Spring Boot wird CORS meistens über einen WebMvcConfigurer oder Spring Security definiert.
