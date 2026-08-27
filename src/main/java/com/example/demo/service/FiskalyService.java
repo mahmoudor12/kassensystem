@@ -1,5 +1,6 @@
 package com.example.demo.service;
 
+
 import com.example.demo.model.*;
 import com.example.demo.repository.*;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -12,10 +13,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestTemplate;
 
 import java.math.BigDecimal;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Optional;
-import java.util.UUID;
+import java.util.*;
 
 @Service
 @RequiredArgsConstructor
@@ -187,72 +185,75 @@ public class FiskalyService {
     }
 
     // Transaktion signieren
-    public String signTransaction(String transactionId, BigDecimal totalGross) throws Exception {
+    public FiskalyResult signTransaction(String transactionId, BigDecimal totalGross) throws Exception {
         if (accessToken == null) authenticate();
         if (tssId == null || clientId == null) {
-            throw new IllegalStateException("TSS oder Client wurde noch nicht erstellt/initialisiert!");
+            throw new IllegalStateException("TSS oder Client wurde nicht initialisiert!");
         }
 
         HttpHeaders headers = new HttpHeaders();
         headers.setBearerAuth(accessToken);
         headers.setContentType(MediaType.APPLICATION_JSON);
 
-        // ==========================================
-        // SCHRITT 1: Transaktion öffnen (ACTIVE, Revision 1)
-        // ==========================================
+        // 1. Transaktion starten (ACTIVE)
         String startUrl = baseUrl + "/tss/" + tssId + "/tx/" + transactionId + "?tx_revision=1";
-
-        Map<String, Object> startRequest = new HashMap<>();
+        Map<String, Object> startRequest = new LinkedHashMap<>();
         startRequest.put("state", "ACTIVE");
         startRequest.put("client_id", clientId);
-
         HttpEntity<Map<String, Object>> startEntity = new HttpEntity<>(startRequest, headers);
         restTemplate.exchange(startUrl, HttpMethod.PUT, startEntity, String.class);
 
-
-        // ==========================================
-        // SCHRITT 2: Transaktion beenden / signieren (FINISHED, Revision 2)
-        // ==========================================
-        String finishUrl = baseUrl + "/tss/" + tssId + "/tx/" + transactionId + "?tx_revision=2";
-
-        Map<String, Object> finishRequest = new HashMap<>();
+        // 2. Transaktion abschließen (FINISHED) – mit der korrekten Struktur
+        Map<String, Object> finishRequest = new LinkedHashMap<>();
         finishRequest.put("state", "FINISHED");
         finishRequest.put("client_id", clientId);
+        // Betrag auf 2 Dezimalstellen formatieren
+        String formattedAmount = totalGross.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
 
-        // Schema definieren
-        finishRequest.put("schema", Map.of(
-                "raw", Map.of(
-                        "process_type", "RECEIPT"
-                )
-        ));
+        // receipt-Objekt bauen
+        Map<String, Object> receipt = new LinkedHashMap<>();
+        receipt.put("receipt_type", "RECEIPT");
 
-        // Prozess-Daten (Belegdaten) definieren - HIER LAG DER FEHLER
-        finishRequest.put("process_data", Map.of(
-                "schema_version", "V1",
-                "receipt_type", "RECEIPT",
-                "amounts_per_vat_rate", new Object[] {
-                        Map.of(
-                                "vat_rate", "NORMAL",
-                                "amount", String.format(java.util.Locale.US, "%.2f", totalGross)
-                        )
-                },
-                "amounts_per_payment_type", new Object[] {
-                        Map.of(
-                                "payment_type", "CASH",
-                                "amount", String.format(java.util.Locale.US, "%.2f", totalGross)
-                        )
-                }
-        ));
+        // amounts_per_vat_rate
+        List<Map<String, Object>> vatRates = new ArrayList<>();
+        Map<String, Object> vatRate = new LinkedHashMap<>();
+        vatRate.put("vat_rate", "NORMAL");
+        vatRate.put("amount", formattedAmount); // String!
+        vatRates.add(vatRate);
+        receipt.put("amounts_per_vat_rate", vatRates);
 
-        HttpEntity<Map<String, Object>> finishEntity = new HttpEntity<>(finishRequest, headers);
+        // amounts_per_payment_type
+        List<Map<String, Object>> paymentTypes = new ArrayList<>();
+        Map<String, Object> payment = new LinkedHashMap<>();
+        payment.put("payment_type", "CASH");
+        payment.put("amount", formattedAmount); // String!
+        paymentTypes.add(payment);
+        receipt.put("amounts_per_payment_type", paymentTypes);
 
+        // schema.standard_v1.receipt
+        Map<String, Object> standardV1 = new LinkedHashMap<>();
+        standardV1.put("receipt", receipt);
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("standard_v1", standardV1);
+        finishRequest.put("schema", schema);
+
+        // JSON serialisieren und loggen
+        String requestJson = objectMapper.writeValueAsString(finishRequest);
+        log.info("📤 Sending finish request JSON: {}", requestJson);
+
+        HttpEntity<String> finishEntity = new HttpEntity<>(requestJson, headers);
+        String finishUrl = baseUrl + "/tss/" + tssId + "/tx/" + transactionId + "?tx_revision=2";
         ResponseEntity<String> response = restTemplate.exchange(
                 finishUrl, HttpMethod.PUT, finishEntity, String.class);
 
         JsonNode json = objectMapper.readTree(response.getBody());
         String signature = json.path("signature").path("value").asText();
-        log.info("✅ Transaction signed successfully: {}", signature);
-        return signature;
+        // ⭐ NEU: Die lückenlose Transaktionsnummer von Fiskaly auslesen
+        int transactionNumber = json.path("transaction_number").asInt();
+        log.info("✅ Transaction signed: {}", signature);
+
+        return new FiskalyResult(signature,transactionNumber);
     }
 
+    public record FiskalyResult(String signature, int transactionNumber) {}
 }

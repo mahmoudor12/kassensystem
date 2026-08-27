@@ -81,4 +81,10 @@ public class CustomerOrderService {
         return orderRepository.findByTableIdAndStatus(tableId, OrderStatus.PAYMENT_REQUESTED)
                 .stream().findFirst().orElse(null);
     }
+
+    public List<CustomerOrder> findAll(){
+
+            return orderRepository.findAllByOrderByCreatedAtDesc();
+
+    }
 }

@@ -25,13 +25,13 @@ public class Transaction {
     private BigDecimal totalNet;
     private BigDecimal totalTax;
     private BigDecimal totalGross;
-
+    private int tseTransactionNumber;
     private String paymentMethod; // Z. B. "CASH", "CARD"
-
+    private String tseTransactionId; // ← Neu!
     // Kommentar ins Deutsche übersetzt (TSE = Technische Sicherheitseinrichtung für Kassen)
     private String tseSignature;
 
-    @OneToMany(cascade = CascadeType.ALL, orphanRemoval = true)
-    @JoinColumn(name = "transaction_id") // Erstellt eine saubere Fremdschlüssel-Spalte in der Artikel-Tabelle
+    @OneToMany(cascade = CascadeType.ALL, fetch = FetchType.EAGER)
+    @JoinColumn(name = "transaction_id")
     private List<TransactionItem> items;
 }

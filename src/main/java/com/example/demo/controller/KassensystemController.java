@@ -2,7 +2,6 @@ package com.example.demo.controller;
 
 import com.example.demo.dto.*;
 import com.example.demo.model.*;
-
 import com.example.demo.repository.ProductRepository;
 import com.example.demo.service.TransactionService;
 import lombok.RequiredArgsConstructor;
@@ -13,7 +12,6 @@ import java.util.List;
 @RestController
 @RequestMapping("/api")
 @RequiredArgsConstructor
-@CrossOrigin(origins = "http://localhost:3000") // السماح لـ Next.js
 public class KassensystemController {
 
     private final ProductRepository productRepository;
@@ -32,8 +30,14 @@ public class KassensystemController {
     }
 
     //
+
     @PostMapping("/transactions/finalize")
-    public Transaction finalizeTransaction(@RequestBody FinalizeRequest request) throws Exception {
+    public ReceiptDto  finalizeTransaction(@RequestBody FinalizeRequest request) throws Exception {
+        // Zur Sicherheit prüfen, ob das cartRequest vom Frontend mitgesendet wurde
+        if (request.getCartRequest() == null) {
+            throw new IllegalArgumentException("Das cartRequest-Objekt im FinalizeRequest ist null!");
+        }
+
         return transactionService.finalizeTransaction(request);
     }
 }
