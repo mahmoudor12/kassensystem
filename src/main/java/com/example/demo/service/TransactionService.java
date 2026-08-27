@@ -3,13 +3,9 @@ package com.example.demo.service;
 import com.example.demo.dto.*;
 import com.example.demo.model.*;
 import com.example.demo.model.TaxType;
-import com.example.demo.repository.CafeTableRepository;
-import com.example.demo.repository.CustomerOrderRepository;
-import com.example.demo.repository.ProductRepository;
-import com.example.demo.repository.TransactionRepository;
+import com.example.demo.repository.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -30,38 +26,53 @@ public class TransactionService {
     private final TransactionRepository transactionRepository;
     private final TaxCalculatorService taxCalculator;
     private final FiskalyService fiskalyService;
+    private final CustomerRepository customerRepository;
+    private final LoyaltyTransactionReporsitory loyaltyTransactionRepository;
+    private final ReceiptPrinterService receiptPrinterService; // ← Neu!
 
-    // Diese Funktion berechnet den Warenkorb (gibt die Summen zurück, ohne zu speichern)
+    // ─── Warenkorb berechnen ────────────────────────────────────────────
     public CartResponse calculateCart(CartRequest request) {
         BigDecimal totalNet = BigDecimal.ZERO;
         BigDecimal totalTax = BigDecimal.ZERO;
-
+        if (request == null || request.getItems() == null || request.getItems().isEmpty()) {
+            return new CartResponse(BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO);
+        }
         for (CartItemRequest itemReq : request.getItems()) {
             Product product = productRepository.findById(itemReq.getProductId())
-                    .orElseThrow(() -> new RuntimeException("Product not found"));
+                    .orElseThrow(() -> new RuntimeException("Product not found: " + itemReq.getProductId()));
 
-            // Bestimmung des Steuertyps: Entweder vom Benutzer gesendet oder der Standardwert
             TaxType taxType = (itemReq.getTaxType() != null) ? itemReq.getTaxType() : product.getDefaultTaxType();
-
-            BigDecimal quantityDecimal = BigDecimal.valueOf(itemReq.getQuantity());
-            BigDecimal net = BigDecimal.valueOf(product.getNetPrice()).multiply(quantityDecimal);
+            BigDecimal net = BigDecimal.valueOf(product.getNetPrice()).multiply(BigDecimal.valueOf(itemReq.getQuantity()));
             BigDecimal tax = taxCalculator.calculateTaxOnly(BigDecimal.valueOf(product.getNetPrice()), itemReq.getQuantity(), taxType);
 
             totalNet = totalNet.add(net);
             totalTax = totalTax.add(tax);
         }
-
         BigDecimal totalGross = totalNet.add(totalTax);
         return new CartResponse(totalNet, totalTax, totalGross);
     }
 
-    // Diese Funktion speichert die Transaktion offiziell inkl. TSE-Signierung
+    // ─── Transaktion finalisieren (inkl. TSE & Beleg) ────────────────────
     @Transactional
-    public Transaction finalizeTransaction(FinalizeRequest request) throws Exception {
-        // 1. Daten wie zuvor berechnen
-        CartResponse calculated = calculateCart(request.getCartRequest());
+    public ReceiptDto finalizeTransaction(FinalizeRequest request) throws Exception {
+        // 1. CartRequest absichern
+        CartRequest cartRequest = request.getCartRequest();
+        if (cartRequest == null) {
+            cartRequest = new CartRequest();
+            cartRequest.setItems(new ArrayList<>());
+        }
+        if (cartRequest.getItems() == null) {
+            cartRequest.setItems(new ArrayList<>());
+        }
 
-        // 2. Erstellen des Transaction-Objekts
+        if (cartRequest.getItems().isEmpty()) {
+            throw new IllegalArgumentException("Warenkorb ist leer – keine Transaktion möglich.");
+        }
+
+        // 2. Berechnen
+        CartResponse calculated = calculateCart(cartRequest);
+
+        // 3. Transaktion erstellen
         Transaction transaction = new Transaction();
         transaction.setTimestamp(LocalDateTime.now());
         transaction.setTotalNet(calculated.getTotalNet());
@@ -69,72 +80,129 @@ public class TransactionService {
         transaction.setTotalGross(calculated.getTotalGross());
         transaction.setPaymentMethod(request.getPaymentMethod());
 
-        // 3. Erstellen der Artikeldetails
+        // 4. Items erstellen
         List<TransactionItem> items = new ArrayList<>();
-        for (CartItemRequest itemReq : request.getCartRequest().getItems()) {
+        for (CartItemRequest itemReq : cartRequest.getItems()) {
             Product product = productRepository.findById(itemReq.getProductId())
-                    .orElseThrow(() -> new RuntimeException("Product not found"));
+                    .orElseThrow(() -> new RuntimeException("Product not found: " + itemReq.getProductId()));
 
             TransactionItem item = new TransactionItem();
             item.setProductName(product.getName());
             item.setQuantity(itemReq.getQuantity());
             item.setUnitNetPrice(BigDecimal.valueOf(product.getNetPrice()));
             item.setAppliedTaxType(itemReq.getTaxType() != null ? itemReq.getTaxType() : product.getDefaultTaxType());
-            item.setTotalItemGross(taxCalculator.calculateGross(BigDecimal.valueOf(product.getNetPrice()), itemReq.getQuantity(), item.getAppliedTaxType()));
+            item.setTotalItemGross(taxCalculator.calculateGross(
+                    BigDecimal.valueOf(product.getNetPrice()),
+                    itemReq.getQuantity(),
+                    item.getAppliedTaxType()
+            ));
             items.add(item);
         }
         transaction.setItems(items);
 
-        // 4. TSE-Signierung über Fiskaly durchführen
-        String transactionId = UUID.randomUUID().toString(); // Eindeutige Transaktions-ID
-        String tseSignature = fiskalyService.signTransaction(transactionId, transaction.getTotalGross());
-        transaction.setTseSignature(tseSignature);
+        // 5. Kunde & Treuepunkte
+        Customer customer = null;
+        if (request.getCustomerEmail() != null && !request.getCustomerEmail().isBlank()) {
+            customer = customerRepository.findByEmail(request.getCustomerEmail()).orElse(null);
+        }
 
-        // 5. Hier wird die Transaktion in der Datenbank gespeichert
-        return transactionRepository.save(transaction);
+        if (customer != null) {
+            // Punkte einlösen
+            if (request.isUseLoyaltyPoints() && customer.getLoyaltyPoints() >= 10) {
+                double maxDiscount = Math.min(customer.getLoyaltyPoints() / 10.0, transaction.getTotalGross().doubleValue());
+                double discount = Math.floor(maxDiscount * 10) / 10.0;
+                int pointsUsed = (int) (discount * 10);
+
+                if (discount > 0) {
+                    transaction.setTotalGross(transaction.getTotalGross().subtract(BigDecimal.valueOf(discount)));
+                    customer.setLoyaltyPoints(customer.getLoyaltyPoints() - pointsUsed);
+
+                    LoyaltyTransaction redeemTx = new LoyaltyTransaction();
+                    redeemTx.setCustomerId(customer.getId());
+                    redeemTx.setPointsChanged(-pointsUsed);
+                    redeemTx.setReason("REDEEMED_FOR_DISCOUNT");
+                    redeemTx.setTransactionAmount(transaction.getTotalGross());
+                    loyaltyTransactionRepository.save(redeemTx);
+                }
+            }
+
+            // Punkte sammeln
+            int pointsEarned = (int) Math.floor(transaction.getTotalGross().doubleValue());
+            if (pointsEarned > 0) {
+                customer.setLoyaltyPoints(customer.getLoyaltyPoints() + pointsEarned);
+                customer.setTotalSpent(customer.getTotalSpent() + transaction.getTotalGross().doubleValue());
+
+                LoyaltyTransaction earnTx = new LoyaltyTransaction();
+                earnTx.setCustomerId(customer.getId());
+                earnTx.setPointsChanged(pointsEarned);
+                earnTx.setReason("EARNED_FROM_PURCHASE");
+                earnTx.setTransactionAmount(transaction.getTotalGross());
+                loyaltyTransactionRepository.save(earnTx);
+            }
+
+            customer.setLastVisit(LocalDateTime.now());
+            customerRepository.save(customer);
+        }
+
+        // 6. TSE‑Signierung (mit finalem Betrag inkl. Rabatt)
+        String txId = UUID.randomUUID().toString();
+        FiskalyService.FiskalyResult fiskalyResult = fiskalyService.signTransaction(txId, transaction.getTotalGross());
+
+        transaction.setTseSignature(fiskalyResult.signature());
+        transaction.setTseTransactionNumber(fiskalyResult.transactionNumber()); // ⭐ Lückenlose Nummer
+        transaction.setTseTransactionId(txId);
+
+        // 7. Transaktion speichern
+        Transaction savedTransaction = transactionRepository.save(transaction);
+
+        // 8. ⭐ Transaktion mit Items neu laden (für den Beleg)
+        Transaction reloaded = transactionRepository.findByIdWithItems(savedTransaction.getId())
+                .orElseThrow(() -> new RuntimeException("Transaktion mit ID " + savedTransaction.getId() + " nicht gefunden"));
+
+        // 9. Beleg generieren
+        ReceiptDto receipt = receiptPrinterService.generateReceipt(reloaded);
+
+        log.info("✅ Transaktion {} abgeschlossen. Beleg-Nr: {}, Artikel: {}",
+                reloaded.getId(),
+                reloaded.getTseTransactionNumber(),
+                reloaded.getItems().size());
+
+        return receipt;
     }
-    // ... (restlicher Code)
 
-    // Kundenauftrag abrechnen und in eine offizielle Rechnung umwandeln
+    // ─── Kundenauftrag abrechnen ──────────────────────────────────────────
     @Transactional
-    public Transaction settleCustomerOrder(Long orderId, String paymentMethod) throws Exception {
-        // 1. Kundenauftrag abrufen
+    public ReceiptDto settleCustomerOrder(Long orderId, String paymentMethod) throws Exception {
         CustomerOrder customerOrder = customerOrderRepository.findById(orderId)
                 .orElseThrow(() -> new RuntimeException("Kundenauftrag nicht gefunden"));
 
-        // 2. Sicherstellen, dass der Kunde die Zahlung bereits angefordert hat
         if (customerOrder.getStatus() != OrderStatus.PAYMENT_REQUESTED) {
             throw new RuntimeException("Für diesen Auftrag wurde noch keine Zahlung angefordert.");
         }
 
-        // 3. Kundenauftrag in ein CartRequest umwandeln (gleiche Struktur wie POS)
+        // 1. CartRequest aus Auftrag erstellen
         CartRequest cartRequest = new CartRequest();
         List<CartItemRequest> cartItems = new ArrayList<>();
-
         for (OrderItem item : customerOrder.getItems()) {
             CartItemRequest req = new CartItemRequest();
             req.setProductId(item.getProductId());
             req.setQuantity(item.getQuantity());
-            // Hier nutzen wir den String-Wert aus der DB und konvertieren ihn in den Enum
-            String appliedTax = String.valueOf(item.getAppliedTaxType());
-            TaxType taxType = (appliedTax != null)
-                    ? TaxType.valueOf(appliedTax.toUpperCase())
-                    : TaxType.NORMAL;
-
-            req.setTaxType(taxType);
+            req.setTaxType(item.getAppliedTaxType());
             cartItems.add(req);
         }
         cartRequest.setItems(cartItems);
 
-        // 4. FinalizeRequest erstellen und die ursprüngliche Rechnungslogik aufrufen
+        // 2. FinalizeRequest erstellen
         FinalizeRequest finalizeRequest = new FinalizeRequest();
         finalizeRequest.setCartRequest(cartRequest);
         finalizeRequest.setPaymentMethod(paymentMethod);
+        finalizeRequest.setCustomerEmail(null); // Kein Kunde bei QR‑Bestellung
+        finalizeRequest.setUseLoyaltyPoints(false);
 
-        // Hier empfangen wir das Transaction-Objekt
-        Transaction transaction = this.finalizeTransaction(finalizeRequest);
+        // 3. Transaktion durchführen (Beleg wird generiert)
+        ReceiptDto receipt = this.finalizeTransaction(finalizeRequest);
 
-        // 5. Kundenauftragsstatus auf PAID setzen und den Tisch freigeben
+        // 4. Status aktualisieren & Tisch freigeben
         customerOrder.setStatus(OrderStatus.PAID);
         customerOrderRepository.save(customerOrder);
 
@@ -143,9 +211,8 @@ public class TransactionService {
         table.setOccupied(false);
         cafeTableRepository.save(table);
 
-        log.info("✅ Kundenauftrag {} wurde abgerechnet und in eine Transaktion umgewandelt.", orderId);
+        log.info("✅ Kundenauftrag {} abgerechnet und Tisch {} freigegeben.", orderId, table.getTableNumber());
 
-        // Rückgabe des korrekten Typs (Transaction)
-        return transaction;
+        return receipt;
     }
 }

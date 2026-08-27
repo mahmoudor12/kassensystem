@@ -1,0 +1,5 @@
+sumup:
+  api-key: "sup_sk_pBYMythVXJyMrqi5S5bG0IN003Tcd2X7M"   # ← ohne Y am Anfang!
+  merchant-code: "MY5GPC8W"                               # ← deine Sandbox-ID
+  sandbox: true                                           # ← true für Test
+  webhook-secret: "sup_sk_pBYMythVXJyMrqi5S5bG0IN003Tcd2X7M"   # ← ohne Y am Anfang!
